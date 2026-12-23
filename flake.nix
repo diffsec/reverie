@@ -60,6 +60,12 @@
         };
     in
     {
+      overlays.default = final: prev: {
+        reverie = self.packages.${prev.system}.default;
+      };
+
+      homeManagerModules.default = import ./home-manager/reverie.nix;
+
       packages = nixpkgs.lib.genAttrs systems (system: {
         default = mkReverie (pkgsFor system);
       });
