@@ -15,7 +15,7 @@
       # Build each package natively when the host matches the target;
       # otherwise instantiate a cross toolchain rooted at the host.
       # `currentSystem` needs an `or` fallback so pure flake evaluation
-      # does not blow up on Lix builds where the attribute is masked.
+      # does not blow up on Nix builds where the attribute is masked.
       hostSystem = builtins.currentSystem or "x86_64-linux";
       pkgsFor =
         system:
