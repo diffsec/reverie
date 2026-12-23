@@ -5,7 +5,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -29,7 +31,7 @@ const usage = `reverie - persistent memory system for coding agents
 
 Usage:
   reverie serve       Start the MCP server over stdio (default)
-  reverie import      Migrate Claude Code auto-memory files into reverie
+  reverie import      Migrate memories from Claude Code or OpenCode into reverie
   reverie status      Show memory counts, DB size, and configuration
   reverie view        List memories in a formatted table
   reverie forget <id> Delete a memory by ID (with confirmation)
@@ -37,8 +39,12 @@ Usage:
   reverie help        Show this help message
 
 Import flags:
-  --project-dir <path>  Import a single memory directory
-  --all-projects        Import all projects (default)
+  --source claude|opencode   Memory source to import (default: claude)
+  --project-dir <path>       claude: import a single memory directory
+  --all-projects             claude: import all projects (default)
+  --opencode-db <path>       opencode: path to opencode.db (default:
+                              resolved from OPENCODE_DB / XDG_DATA_HOME,
+                              falling back to ~/.local/share/opencode)
 
 View flags:
   --layer l2|l3         Memory layer to list (default: l2)
@@ -60,6 +66,10 @@ Environment:
   REVERIE_CONFIG       Override config file path
   REVERIE_LOG_LEVEL    Set log level (debug, info, warn, error)
   REVERIE_DISABLED     Set to 1 to disable all tools (return stub responses)
+  XDG_DATA_HOME        OpenCode data dir override used to resolve the
+                       opencode.db path for 'import --source opencode'
+  OPENCODE_DB          OpenCode database override (absolute, or relative to
+                       the OpenCode data dir) — wins over XDG_DATA_HOME
 `
 
 func main() {
@@ -282,6 +292,53 @@ func runStatus() error {
 }
 
 func runImport() error {
+	// Parse flags first so unknown/contradictory arguments fail before any
+	// heavy bootstrap (database, embedder).
+	var source, projectDir, opencodeDBPath string
+	allProjects := false
+	args := os.Args[2:] // skip "reverie" and "import"
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--source":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--source requires a value argument")
+			}
+			i++
+			source = args[i]
+		case "--project-dir":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--project-dir requires a path argument")
+			}
+			i++
+			projectDir = args[i]
+		case "--all-projects":
+			allProjects = true
+		case "--opencode-db":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--opencode-db requires a path argument")
+			}
+			i++
+			opencodeDBPath = args[i]
+		default:
+			return fmt.Errorf("unknown flag %q (see 'reverie help' for import flags)", args[i])
+		}
+	}
+	if source == "" {
+		source = "claude"
+	}
+	switch source {
+	case "claude", "opencode":
+	default:
+		return fmt.Errorf("unknown source %q (want \"claude\" or \"opencode\")", source)
+	}
+	if source == "opencode" {
+		if projectDir != "" || allProjects {
+			return fmt.Errorf("--project-dir/--all-projects apply to the claude source only")
+		}
+	} else if opencodeDBPath != "" {
+		return fmt.Errorf("--opencode-db applies to the opencode source only")
+	}
+
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
@@ -316,26 +373,24 @@ func runImport() error {
 	imp := migrate.NewImporter(store, embedder, assigner, logger)
 	ctx := context.Background()
 
-	// Parse flags: --project-dir <path> or --all-projects (default).
-	var projectDir string
-	args := os.Args[2:] // skip "reverie" and "import"
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--project-dir":
-			if i+1 >= len(args) {
-				return fmt.Errorf("--project-dir requires a path argument")
-			}
-			i++
-			projectDir = args[i]
-		case "--all-projects":
-			// Explicit default; nothing to set.
-		default:
-			return fmt.Errorf("unknown flag %q (expected --project-dir <path> or --all-projects)", args[i])
-		}
-	}
-
 	var result *migrate.ImportResult
-	if projectDir != "" {
+	if source == "opencode" {
+		dbPath := opencodeDBPath
+		if dbPath == "" {
+			dbPath, err = migrate.ResolveOpencodeDB()
+			if err != nil {
+				return err
+			}
+		}
+		if _, statErr := os.Stat(dbPath); statErr != nil {
+			if errors.Is(statErr, fs.ErrNotExist) {
+				return fmt.Errorf("opencode database not found at %s — start OpenCode once "+
+					"so it creates the database, or pass --opencode-db <path>", dbPath)
+			}
+			return fmt.Errorf("inspect opencode database %s: %w", dbPath, statErr)
+		}
+		result, err = imp.ImportOpencodeDB(ctx, dbPath)
+	} else if projectDir != "" {
 		result, err = imp.ImportDir(ctx, projectDir)
 	} else {
 		home, homeErr := os.UserHomeDir()
@@ -349,8 +404,12 @@ func runImport() error {
 		return err
 	}
 
-	fmt.Fprintf(os.Stderr, "\nImport complete: %d files scanned, %d facts created, %d skipped\n",
-		result.FilesScanned, result.FactsCreated, result.Skipped)
+	noun := "files"
+	if source == "opencode" {
+		noun = "sessions"
+	}
+	fmt.Fprintf(os.Stderr, "\nImport complete: %d %s scanned, %d facts created, %d skipped\n",
+		result.FilesScanned, noun, result.FactsCreated, result.Skipped)
 	if len(result.Errors) > 0 {
 		fmt.Fprintf(os.Stderr, "Errors (%d):\n", len(result.Errors))
 		for _, e := range result.Errors {
