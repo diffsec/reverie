@@ -138,10 +138,33 @@ func (imp *Importer) importFile(ctx context.Context, path, dir string, result *I
 		imp.logger("  warning: %s has no type field in frontmatter\n", filepath.Base(path))
 	}
 
-	imp.logger("  importing %s (%s)...\n", filepath.Base(path), subtype)
+	label := filepath.Base(path)
+	if subtype != "" {
+		// Keep the taxonomy cue in the log line (mirrors the old
+		// "importing <file> (<subtype>)" format) now that the shared helper
+		// no longer formats subtypes itself.
+		label = fmt.Sprintf("%s [%s]", label, subtype)
+	}
+	source := "migrated:" + filepath.Base(dir) + "/" + filepath.Base(path)
+	return imp.insertContentFact(ctx, result, label, parsed.Body, source, subtype, nil)
+}
+
+// insertContentFact runs the shared ingestion pipeline: embed the content,
+// assign it to a cluster, insert it as an L2 fact, and fold the outcome into
+// result. label identifies the item in log lines; source becomes the fact's
+// provenance tag; subtype and tags are stored verbatim ("" / nil when not
+// applicable). Duplicate content (same hash) is detected by comparing the ID
+// returned by InsertFact with the freshly generated one.
+func (imp *Importer) insertContentFact(
+	ctx context.Context,
+	result *ImportResult,
+	label, content, source, subtype string,
+	tags []string,
+) error {
+	imp.logger("  importing %s\n", label)
 
 	// Compute embedding.
-	vecs, err := imp.embedder.Embed(ctx, []string{parsed.Body})
+	vecs, err := imp.embedder.Embed(ctx, []string{content})
 	if err != nil {
 		return fmt.Errorf("embed: %w", err)
 	}
@@ -153,19 +176,17 @@ func (imp *Importer) importFile(ctx context.Context, path, dir string, result *I
 		return fmt.Errorf("cluster assign: %w", err)
 	}
 
-	// Derive a source tag from the directory name and filename.
-	source := "migrated:" + filepath.Base(dir) + "/" + filepath.Base(path)
-
 	// Construct the fact with a known ID so we can detect duplicates.
 	factID := uuid.New().String()
 	fact := memory.Fact{
 		ID:         factID,
-		Content:    parsed.Body,
+		Content:    content,
 		Subtype:    subtype,
 		Source:     source,
 		Embedding:  vec,
 		ClusterID:  clusterID,
 		Confidence: 1.0,
+		Tags:       tags,
 	}
 
 	returnedID, err := imp.store.InsertFact(ctx, fact)
@@ -176,12 +197,12 @@ func (imp *Importer) importFile(ctx context.Context, path, dir string, result *I
 	if returnedID != factID {
 		// InsertFact returned an existing ID — content hash already exists.
 		result.Skipped++
-		imp.logger("  skipped %s (duplicate)\n", filepath.Base(path))
+		imp.logger("  skipped %s (duplicate)\n", label)
 		return nil
 	}
 
 	result.FactsCreated++
-	imp.logger("  created %s (id=%s, cluster=%s)\n", filepath.Base(path), returnedID, clusterID)
+	imp.logger("  created %s (id=%s, cluster=%s)\n", label, returnedID, clusterID)
 
 	// Update cluster centroid if assigned to an existing cluster.
 	if !isNew {
